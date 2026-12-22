@@ -84,24 +84,65 @@ injectCSS()
 removeCSS()
 ```
 
+### Choosing an injection strategy
+
+Set `strategy` on each call to `injectCSS`. The default target is `document.head`.
+
+| Strategy | Behavior |
+|---|---|
+| `'styleTag'` (default) | Inserts a `<style>` element for each CSS payload in the target. |
+| `'adoptedStyleSheets'` | Shares constructed stylesheets across compatible shadow roots in the same document. `injectCSS` throws synchronously if it cannot apply them. |
+| `'auto'` | Uses constructed stylesheets for compatible shadow roots in production when safe. Otherwise uses `'styleTag'`. |
+
+The most recent successful call determines the strategy for that target. If a switch fails, the previous styles stay in place. Omitting `strategy` selects `'styleTag'` again.
+
+#### Browser and CSS compatibility
+
+The plugin checks for a usable `CSSStyleSheet` constructor, `replaceSync()` and `ShadowRoot.adoptedStyleSheets` in the target's own window. This also works for shadow roots inside same-origin iframes.
+
+| Condition | `'auto'` in production | Explicit `'adoptedStyleSheets'` |
+|---|---|---|
+| No target, or an `HTMLElement` such as `document.head` | Uses style tags | Throws |
+| The browser lacks support or fails to create, populate or adopt the sheet | Uses style tags | Throws |
+| The plugin uses `useStrictCSP`, custom `attributes`, `styleId`, `injectCode` or `injectCodeFunction` | Keeps the configured injection behavior | Throws |
+| An external `@import` remains in the bundled CSS | Uses style tags | Throws |
+| The shadow root already has third-party adopted sheets | Uses style tags | Appends after the existing sheets |
+
+[`replaceSync()`](https://developer.mozilla.org/en-US/docs/Web/API/CSSStyleSheet/replaceSync) discards external `@import` rules. The browser orders [adopted stylesheets](https://developer.mozilla.org/en-US/docs/Web/API/ShadowRoot/adoptedStyleSheets) after regular stylesheets in the shadow root, which can change which rule wins in the cascade.
+
 ### Removing CSS from one target
 
 Pass the same `HTMLElement` or `ShadowRoot` to `injectCSS` and `removeCSS`. Each target has its own lifecycle. Removing styles from a host element leaves its shadow root untouched.
 
 ```ts
+import './widget.css'
 import { injectCSS, removeCSS } from 'virtual:css-injected-by-js'
 
-injectCSS()                            // document.head
-injectCSS({ target: shadowRootA })
-injectCSS({ target: shadowRootB })
+function createRoot() {
+  const host = document.body.appendChild(document.createElement('div'))
+  return host.attachShadow({ mode: 'open' })
+}
 
-removeCSS({ target: shadowRootA })     // B and document.head keep their styles
+const a = createRoot()
+const b = createRoot()
+
+injectCSS()   // document.head
+injectCSS({ target: a, strategy: 'adoptedStyleSheets' })
+injectCSS({ target: b, strategy: 'adoptedStyleSheets' })
+
+removeCSS({ target: a })               // B and document.head keep their styles
 removeCSS({ target: document.head })   // B still has its styles
-injectCSS({ target: shadowRootA })     // A receives the CSS again
+injectCSS({ target: a, strategy: 'adoptedStyleSheets' })
 removeCSS()                            // All targets
 ```
 
-Calling `injectCSS` again for an active target leaves existing styles in place without duplicating or reordering them. A single `removeCSS({ target })` removes the plugin's styles for that target, even after multiple injection calls. Repeated removal is safe. Styles added independently by your app or other libraries stay in place.
+Repeating the same injection leaves existing styles in place without duplicating or reordering them. A single `removeCSS({ target })` removes the plugin's style tags or adopted sheets for that target, even after multiple injection calls. Repeated removal is safe. Styles added independently by your app or other libraries stay in place.
+
+### Sharing and releasing stylesheets
+
+The plugin caches constructed stylesheets by document and the exact CSS text of each chunk. In the example above, both roots share the same `CSSStyleSheet` for each distinct CSS payload. Each iframe document gets its own instance. Treat shared sheets as read-only because editing one affects every root that adopted it.
+
+Removing one target leaves the shared sheet available to other active targets. After the last target releases it, a later injection may create a new object. Call `removeCSS({ target })` when a component disconnects to release its resources promptly. In browsers without `WeakRef`, the plugin keeps a strong reference to each active target until removal.
 
 ### Shadow DOM example
 
@@ -120,7 +161,7 @@ class MyWidget extends HTMLElement {
   }
 
   connectedCallback() {
-    injectCSS({ target: this.root })
+    injectCSS({ target: this.root, strategy: 'auto' })
   }
 
   disconnectedCallback() {
@@ -174,12 +215,13 @@ The virtual module exports these types and functions.
 
 ```ts
 declare module 'virtual:css-injected-by-js' {
+  export type CSSInjectionStrategy = 'styleTag' | 'adoptedStyleSheets' | 'auto';
+
   export interface InjectCSSOptions {
-    /**
-     * The DOM element where the <style> tag will be injected.
-     * @default document.head
-     */
+    /** Defaults to document.head. */
     target?: HTMLElement | ShadowRoot;
+    /** Defaults to 'styleTag'. */
+    strategy?: CSSInjectionStrategy;
   }
 
   export interface RemoveCSSOptions {
@@ -197,15 +239,17 @@ declare module 'virtual:css-injected-by-js' {
 
 Entries and lazy chunks in the same build share a runtime. Separate builds keep their styles and cleanup independent. Each JavaScript chunk registers its CSS before the application code runs. The virtual module ignores `topExecutionPriority` so that your first call to `injectCSS()` can apply all CSS loaded so far.
 
-With `relativeCSSInjection` and CSS code splitting, a lazy-loaded chunk applies its CSS to every active target as soon as the chunk runs. Removing a target stops those updates. Calling `injectCSS` for it again also applies any CSS loaded while it was inactive. Removing styles leaves `getRawCSS()` unchanged.
+With `relativeCSSInjection` and CSS code splitting, a lazy-loaded chunk applies its CSS to each active target using that target's strategy. Removing a target stops those updates. Calling `injectCSS` for it again also applies any CSS loaded while it was inactive. Removing styles leaves `getRawCSS()` unchanged.
+
+If a later chunk contains incompatible CSS, `'auto'` switches all of the plugin's styles for that target to style tags to preserve their order. With explicit `'adoptedStyleSheets'`, the target keeps its existing styles and the dynamic `import()` rejects. Other compatible targets still receive the new CSS.
 
 ### Custom injection code
 
-For `injectCode` and `injectCodeFunction`, the virtual module uses a `MutationObserver` to identify styles added during the callback. Append your `<style>` elements synchronously to the configured target. If you insert styles elsewhere or defer the insertion with a promise, timer or animation frame, your code must handle their cleanup.
+For `injectCode` and `injectCodeFunction`, the virtual module uses a `MutationObserver` to identify styles added during the callback. Append `<style>` or `<link rel="stylesheet">` elements synchronously as direct children of the configured target. If you insert styles elsewhere or defer the insertion with a promise, timer or animation frame, your code must handle their cleanup.
 
 ### Development and hot module replacement
 
-Vite keeps its original `<style data-vite-dev-id>` elements for hot module replacement (HMR). The virtual module mutes those styles while `document.head` is inactive and synchronizes copies in other active targets. Removing one target stops its updates while HMR continues for the others.
+Vite keeps its original `<style data-vite-dev-id>` elements for hot module replacement (HMR). The virtual module mutes those styles while `document.head` is inactive. In development, `'auto'` and `'styleTag'` synchronize copies in other active targets. Use explicit `'adoptedStyleSheets'` to test constructed sheets with HMR. Removing one target stops its updates while HMR continues for the others.
 
 ---
 

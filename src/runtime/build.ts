@@ -1,4 +1,5 @@
-import type { InjectCSSOptions, RemoveCSSOptions } from 'virtual:css-injected-by-js';
+import type { SheetManager } from './sheets.js';
+import type { CSSInjectionStrategy, InjectCSSOptions, RemoveCSSOptions } from 'virtual:css-injected-by-js';
 
 type Target = HTMLElement | ShadowRoot;
 
@@ -19,10 +20,10 @@ export interface Runtime {
 }
 
 // This factory is serialized into the virtual module. All runtime helpers belong inside it.
-export function createRuntime(scope: { raw?: string }): Runtime {
+export function createRuntime(dev: boolean, sheets: SheetManager, scope: { raw?: string }): Runtime {
     let payloads = new Set<Payload>();
     type Handle = Pick<WeakRef<Target>, 'deref'>;
-    type Entry = { handle: Handle; nodes: Map<Payload, HTMLElement[]> };
+    type Entry = { strategy: CSSInjectionStrategy; handle: Handle; nodes: Map<Payload, HTMLElement[]> };
     const entries = new WeakMap<Target, Entry>();
     const active = new Set<Handle>();
     const collected =
@@ -33,7 +34,7 @@ export function createRuntime(scope: { raw?: string }): Runtime {
     function track(target: Target): Entry {
         // Legacy browsers can still clean up deterministically with removeCSS().
         const handle = typeof WeakRef === 'function' ? new WeakRef(target) : { deref: () => target };
-        const entry: Entry = { handle, nodes: new Map() };
+        const entry: Entry = { strategy: 'styleTag', handle, nodes: new Map() };
         entries.set(target, entry);
         active.add(handle);
         collected?.register(target, handle, handle);
@@ -41,11 +42,21 @@ export function createRuntime(scope: { raw?: string }): Runtime {
     }
 
     function forEachTarget(fn: (target: Target) => void) {
+        let failure: unknown;
         for (const handle of active) {
             const target = handle.deref();
-            if (target) fn(target);
-            else active.delete(handle);
+            if (!target) {
+                active.delete(handle);
+                continue;
+            }
+            try {
+                fn(target);
+            } catch (error) {
+                // A rejected explicit strategy must not starve other live targets of a lazy chunk.
+                failure ??= error;
+            }
         }
+        if (failure) throw failure;
     }
 
     function append(target: Target, payload: Payload, nodes: HTMLElement[]) {
@@ -103,7 +114,7 @@ export function createRuntime(scope: { raw?: string }): Runtime {
         }
     }
 
-    function sync(target: Target, entry: Entry) {
+    function syncTags(target: Target, entry: Entry) {
         for (const [payload, nodes] of entry.nodes) {
             if (!payloads.has(payload)) {
                 detach(target, payload, nodes);
@@ -130,13 +141,39 @@ export function createRuntime(scope: { raw?: string }): Runtime {
         }
     }
 
+    function clearTags(target: Target, entry: Entry) {
+        for (const [payload, nodes] of entry.nodes) detach(target, payload, nodes);
+        entry.nodes.clear();
+    }
+
+    function sync(target: Target, entry: Entry, strategy = entry.strategy) {
+        const auto = strategy === 'auto';
+        if (strategy !== 'styleTag' && !auto && strategy !== 'adoptedStyleSheets') {
+            throw new TypeError('[vite-plugin-css-injected-by-js] Invalid CSS injection strategy: ' + strategy);
+        }
+        if ((strategy === 'adoptedStyleSheets' || (auto && !dev)) && sheets.adopt(target, payloads, auto)) {
+            clearTags(target, entry);
+        } else {
+            // Complete the replacement before releasing the previous strategy.
+            const hadTags = entry.nodes.size > 0;
+            try {
+                syncTags(target, entry);
+                sheets.release(target);
+            } catch (error) {
+                if (!hadTags) clearTags(target, entry);
+                throw error;
+            }
+        }
+        entry.strategy = strategy;
+    }
+
     function injectCSS(options?: InjectCSSOptions) {
         if (typeof document === 'undefined') return;
         const target = options?.target ?? document.head;
         if (!target) return;
         const existing = entries.get(target);
         try {
-            sync(target, existing ?? track(target));
+            sync(target, existing ?? track(target), options?.strategy ?? 'styleTag');
         } catch (error) {
             if (!existing) remove(target);
             throw error;
@@ -146,7 +183,8 @@ export function createRuntime(scope: { raw?: string }): Runtime {
     function remove(target: Target) {
         const entry = entries.get(target);
         if (!entry) return;
-        for (const [payload, nodes] of entry.nodes) detach(target, payload, nodes);
+        sheets.release(target);
+        clearTags(target, entry);
         entries.delete(target);
         active.delete(entry.handle);
         collected?.unregister(entry.handle);

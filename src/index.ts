@@ -16,6 +16,7 @@ import type { OutputAsset, OutputChunk } from 'rolldown';
 import type { Plugin, ResolvedConfig } from 'vite';
 import { createRuntime } from './runtime/build.js';
 import { watchStyles } from './runtime/dev.js';
+import { createSheetManager } from './runtime/sheets.js';
 
 const VIRTUAL_MODULE_ID = 'virtual:css-injected-by-js';
 const RESOLVED_VIRTUAL_MODULE_ID = '\0' + VIRTUAL_MODULE_ID;
@@ -72,7 +73,15 @@ export default function cssInjectedByJsPlugin({
                     isVirtualModuleUsed = true;
 
                     // The factory has no module dependencies and runs in the consumer's realm.
-                    const factory = `(${createRuntime.toString()})(${isBuild ? 'scope' : '{}'})`;
+                    const incompatibleOption = Object.entries({
+                        injectCode,
+                        injectCodeFunction,
+                        styleId,
+                        useStrictCSP,
+                        attributes: attributes && Object.keys(attributes).length,
+                    }).find(([, value]) => value)?.[0];
+                    const manager = `(${createSheetManager.toString()})(${JSON.stringify(incompatibleOption)})`;
+                    const factory = `(${createRuntime.toString()})(${!isBuild}, ${manager}, ${isBuild ? 'scope' : '{}'})`;
                     const setup = isBuild
                         ? `const scope = globalThis.${VIRTUAL_MODULE_SCOPE} ??= {};
                            const runtime = scope.__VITE_CSS_RUNTIME__ ??= ${factory};
