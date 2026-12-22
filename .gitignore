@@ -5,3 +5,5 @@ coverage
 /live-test
 /test/fixtures-cache
 /test/fixtures-dist
+/test-results
+/playwright-report

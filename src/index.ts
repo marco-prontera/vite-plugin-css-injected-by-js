@@ -2,18 +2,20 @@ import {
     buildCSSInjectionCode,
     buildJsCssMap,
     clearImportedCssViteMetadataFromBundle,
+    createVirtualScope,
     globalCssInjection,
     isCSSRequest,
     relativeCssInjection,
     removeLinkStyleSheets,
     resolveInjectionCode,
     VIRTUAL_MODULE_CSS_KEY,
+    VIRTUAL_MODULE_SCOPE,
     warnLog,
 } from './utils.js';
-import type { OutputAsset } from 'rolldown';
+import type { OutputAsset, OutputChunk } from 'rolldown';
 import type { Plugin, ResolvedConfig } from 'vite';
-import { injectCSS as buildInject, removeCSS as buildRemove, getRawCSS as buildRaw } from './runtime/build.js';
-import { injectCSS as devInject, removeCSS as devRemove, getRawCSS as devRaw } from './runtime/dev.js';
+import { createRuntime } from './runtime/build.js';
+import { watchStyles } from './runtime/dev.js';
 
 const VIRTUAL_MODULE_ID = 'virtual:css-injected-by-js';
 const RESOLVED_VIRTUAL_MODULE_ID = '\0' + VIRTUAL_MODULE_ID;
@@ -46,6 +48,7 @@ export default function cssInjectedByJsPlugin({
 
     let isBuild = false;
     let isVirtualModuleUsed = false;
+    let scope = createVirtualScope();
 
     if (styleId) {
         warnLog(
@@ -67,52 +70,21 @@ export default function cssInjectedByJsPlugin({
             load(id) {
                 if (id === RESOLVED_VIRTUAL_MODULE_ID) {
                     isVirtualModuleUsed = true;
-                    
-                    // Convert the actual TypeScript functions back into strings!
-                    // Note: .toString() removes the 'export' keyword, so we add it back.
-                    if (isBuild) {
-                        return `
-                            export ${buildInject.toString()}
-                            export ${buildRemove.toString()}
-                            export ${buildRaw.toString()}
-                        `;
-                    } else {
-                        // For dev, you might need to prepend your cache variables first
-                        return `
-                            var _cssEnabled = false;
-                            var _styleCache = new Set();
-                            var _observer = null;
-                            function _observe() {
-                              if (_observer && typeof document !== 'undefined') {
-                                _observer.observe(document.documentElement, { childList: true, subtree: true });
-                              }
-                            }
-                            if (typeof document !== 'undefined') {
-                              document.querySelectorAll('style[data-vite-dev-id]').forEach(function(n) {
-                                n.setAttribute('media', 'not all');
-                                _styleCache.add(n);
-                              });
-                              _observer = new MutationObserver(function(muts) {
-                                if (_cssEnabled) return;
-                                muts.forEach(function(m) {
-                                  m.addedNodes.forEach(function(n) {
-                                    if (n.nodeType === 1 && n.tagName === 'STYLE' && n.hasAttribute('data-vite-dev-id')) {
-                                      n.setAttribute('media', 'not all');
-                                      _styleCache.add(n);
-                                    }
-                                  });
-                                });
-                              });
-                              _observe();
-                            }
 
-                            export ${devInject.toString()}
-                            export ${devRemove.toString()}
-                            export ${devRaw.toString()}
-                        `;
-                    }
+                    // The factory has no module dependencies and runs in the consumer's realm.
+                    const factory = `(${createRuntime.toString()})(${isBuild ? 'scope' : '{}'})`;
+                    const setup = isBuild
+                        ? `const scope = globalThis.${VIRTUAL_MODULE_SCOPE} ??= {};
+                           const runtime = scope.__VITE_CSS_RUNTIME__ ??= ${factory};
+                           for (const payload of (scope.__VITE_CSS_QUEUE__ ?? []).splice(0)) runtime.register(payload);`
+                        : `const runtime = ${factory};
+                           const dispose = (${watchStyles.toString()})(runtime);
+                           if (import.meta.hot) import.meta.hot.dispose(dispose);`;
+                    return `${setup}
+                        export const { injectCSS, removeCSS, getRawCSS } = runtime;
+                    `;
                 }
-            }
+            },
         },
         {
             apply: 'build',
@@ -137,22 +109,47 @@ export default function cssInjectedByJsPlugin({
             configResolved(_config) {
                 config = _config;
             },
+            renderStart() {
+                scope = createVirtualScope();
+            },
+            renderChunk(code, chunk) {
+                if (isVirtualModuleUsed) scope.record(code, chunk);
+            },
+            augmentChunkHash() {
+                if (isVirtualModuleUsed) return scope.key();
+            },
             async generateBundle(opts, bundle) {
                 if (config.build.ssr && !isVirtualModuleUsed) {
                     return;
                 }
 
-                const buildCssCode = (cssToInject: string) =>
-                    buildCSSInjectionCode({
+                const buildCssCode = async (cssToInject: string) => {
+                    const styleAttributes = styleId ? { id: styleId, ...attributes } : attributes;
+                    if (isVirtualModuleUsed && !injectCode && !injectCodeFunction) {
+                        // Resolve attribute factories once per payload, just like defaultInjectCode.
+                        const resolved = Object.entries(styleAttributes ?? {}).map(([name, value]) => [
+                            name,
+                            typeof value === 'function' ? value() : value,
+                        ]);
+                        return {
+                            code: '',
+                            style: {
+                                attributes: resolved.length ? Object.fromEntries(resolved) : undefined,
+                                strict: useStrictCSP,
+                            },
+                        };
+                    }
+                    return buildCSSInjectionCode({
                         buildOptions: config.build,
                         cssToInject,
                         cssCodeReference: isVirtualModuleUsed ? VIRTUAL_MODULE_CSS_KEY : undefined,
                         injectCode,
                         injectCodeFunction,
                         injectionCodeFormat,
-                        attributes: styleId ? { id: styleId, ...attributes } : attributes,
+                        attributes: styleAttributes,
                         useStrictCSP,
                     });
+                };
 
                 const cssAssetsFilter = (asset: OutputAsset): boolean => {
                     return typeof cssAssetsFilterFunction == 'function' ? cssAssetsFilterFunction(asset) : true;
@@ -207,6 +204,21 @@ export default function cssInjectedByJsPlugin({
                     );
                 }
 
+                if (isVirtualModuleUsed) {
+                    const scoped = Object.values(bundle).filter(
+                        (file): file is OutputChunk => file.type === 'chunk' && file.code.includes(VIRTUAL_MODULE_SCOPE)
+                    );
+                    // A standalone library can have a fixed CSS filename. Include its
+                    // final payload, since there is no other chunk to coordinate with.
+                    if (scoped.length === 1) {
+                        scope = createVirtualScope();
+                        scope.record(scoped[0].code, scoped[0]);
+                    }
+                    const key = scope.key();
+                    for (const file of scoped) {
+                        file.code = file.code.replaceAll(`globalThis.${VIRTUAL_MODULE_SCOPE}`, `globalThis.${key}`);
+                    }
+                }
                 clearImportedCssViteMetadataFromBundle(bundle, unusedCssAssets);
 
                 const htmlFiles = Object.keys(bundle).filter((i) => i.endsWith('.html'));

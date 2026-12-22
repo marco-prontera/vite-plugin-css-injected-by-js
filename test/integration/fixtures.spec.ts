@@ -299,8 +299,8 @@ describeIntegration('fixture templates', () => {
             // Shadow DOM setup code should be present
             expect(entryChunk.code).toContain('attachShadow');
 
-            // Virtual-module mode wraps injection with document_head shadowing
-            expect(entryChunk.code).toContain('document_head');
+            // Built-in injection shares one runtime across chunks.
+            expect(entryChunk.code).toContain('__VITE_CSS_RUNTIME__');
         } finally {
             await fixture.cleanup();
         }

@@ -84,30 +84,47 @@ injectCSS()
 removeCSS()
 ```
 
-### ⚠️ Advanced Configuration Limitations
+### Removing CSS from one target
 
-When using the `virtual:css-injected-by-js` module, please be aware of the following architectural boundaries:
+Pass the same `HTMLElement` or `ShadowRoot` to `injectCSS` and `removeCSS`. Each target has its own lifecycle. Removing styles from a host element leaves its shadow root untouched.
 
-* **`topExecutionPriority` is ignored:** When using the virtual module, the plugin forces the injection payload to the absolute top of your chunks. This is mathematically required to ensure the CSS Queue is initialized before your application code calls `injectCSS()`.
-* **Custom `injectCode` Boundaries:** The `removeCSS()` function uses a synchronous `MutationObserver` on the target element. It will fail to track and remove your styles if your custom code:
-  1. Injects into an element other than the configured `target`.
-  2. Uses asynchronous logic (`setTimeout`, Promises, `requestAnimationFrame`).
-  3. Uses Constructable Stylesheets (`new CSSStyleSheet()`) instead of actual DOM nodes.
+```ts
+import { injectCSS, removeCSS } from 'virtual:css-injected-by-js'
+
+injectCSS()                            // document.head
+injectCSS({ target: shadowRootA })
+injectCSS({ target: shadowRootB })
+
+removeCSS({ target: shadowRootA })     // B and document.head keep their styles
+removeCSS({ target: document.head })   // B still has its styles
+injectCSS({ target: shadowRootA })     // A receives the CSS again
+removeCSS()                            // All targets
+```
+
+Calling `injectCSS` again for an active target leaves existing styles in place without duplicating or reordering them. A single `removeCSS({ target })` removes the plugin's styles for that target, even after multiple injection calls. Repeated removal is safe. Styles added independently by your app or other libraries stay in place.
 
 ### Shadow DOM example
 
-Pass a `target` option to inject the CSS into a `ShadowRoot` instead of `document.head`:
+Create the shadow root once so the same component instance can disconnect and reconnect. Each instance cleans up only its own styles.
 
 ```ts
-import { injectCSS } from 'virtual:css-injected-by-js'
+import './widget.css'
+import { injectCSS, removeCSS } from 'virtual:css-injected-by-js'
 
 class MyWidget extends HTMLElement {
-  connectedCallback() {
-    const shadow = this.attachShadow({ mode: 'open' })
-    shadow.innerHTML = `<div class="widget">Hello</div>`
+  private readonly root = this.attachShadow({ mode: 'open' })
 
-    // Inject the bundled CSS into this Shadow DOM
-    injectCSS({ target: shadow })
+  constructor() {
+    super()
+    this.root.innerHTML = '<div class="widget">Hello</div>'
+  }
+
+  connectedCallback() {
+    injectCSS({ target: this.root })
+  }
+
+  disconnectedCallback() {
+    removeCSS({ target: this.root })
   }
 }
 
@@ -116,8 +133,7 @@ customElements.define('my-widget', MyWidget)
 
 ### Server-Side Rendering (SSR) extraction
 
-In SSR environments (like Next.js, Nuxt, or custom Node servers), DOM methods like `document.head.appendChild` are not available. Calling `injectCSS()` will safely do nothing. 
-Instead, you can extract the raw CSS string to manually inject it into your server-rendered HTML payload.
+In environments without a DOM, including SSR and Web Workers, `injectCSS()` and `removeCSS()` do nothing. Use `getRawCSS()` to include the CSS from loaded chunks in your server-rendered HTML.
 
 ```ts
 import { getRawCSS } from 'virtual:css-injected-by-js'
@@ -130,20 +146,21 @@ export function render() {
     <!DOCTYPE html>
     <html>
       <head>
-        <style>\${cssString}</style>
+        <style>${cssString}</style>
       </head>
       <body>
-        <div id="app">\${appHtml}</div>
+        <div id="app">${appHtml}</div>
       </body>
     </html>
   `
 }
 ```
-> **Note:** In Vite Dev Mode (`npm run dev`), `getRawCSS()` will return an empty string because Vite handles CSS natively via HMR. Test your SSR CSS extraction using the production build (`npm run build`).
+
+In development, Vite manages CSS through HMR and `getRawCSS()` returns an empty string. Test SSR extraction with a production build.
 
 ### TypeScript support
 
-The plugin ships type declarations for the virtual module. Add it to your `tsconfig.json`:
+Add the virtual module's type declarations to your `tsconfig.json`.
 
 ```jsonc
 {
@@ -153,7 +170,7 @@ The plugin ships type declarations for the virtual module. Add it to your `tscon
 }
 ```
 
-The `InjectCSSOptions` interface:
+The virtual module exports these types and functions.
 
 ```ts
 declare module 'virtual:css-injected-by-js' {
@@ -165,40 +182,30 @@ declare module 'virtual:css-injected-by-js' {
     target?: HTMLElement | ShadowRoot;
   }
 
+  export interface RemoveCSSOptions {
+    /** Omit the target to remove the plugin's styles from all targets. */
+    target?: HTMLElement | ShadowRoot;
+  }
+
   export function injectCSS(options?: InjectCSSOptions): void;
-  export function removeCSS(): void;
-  
-  /**
-   * Returns the raw extracted CSS string. 
-   * Highly useful for Server-Side Rendering (SSR) where DOM injection is impossible.
-   */
+  export function removeCSS(options?: RemoveCSSOptions): void;
   export function getRawCSS(): string;
 }
 ```
 
-### How it works under the hood
+### Production builds and dynamic imports
 
-#### Build mode (Queue & Unlock)
+Entries and lazy chunks in the same build share a runtime. Separate builds keep their styles and cleanup independent. Each JavaScript chunk registers its CSS before the application code runs. The virtual module ignores `topExecutionPriority` so that your first call to `injectCSS()` can apply all CSS loaded so far.
 
-During the build, each chunk's CSS injection code is wrapped in a function and pushed onto a global queue (`globalThis.__VITE_CSS_QUEUE__`). The CSS is **not** injected until you call `injectCSS()`. When called:
+With `relativeCSSInjection` and CSS code splitting, a lazy-loaded chunk applies its CSS to every active target as soon as the chunk runs. Removing a target stops those updates. Calling `injectCSS` for it again also applies any CSS loaded while it was inactive. Removing styles leaves `getRawCSS()` unchanged.
 
-1. A global flag (`globalThis.__VITE_CSS_UNLOCKED__`) is set to `true`.
-2. The queue is flushed — all pending CSS is injected.
-3. Any future lazy-loaded chunks that arrive after the unlock inject their CSS immediately.
+### Custom injection code
 
-This ensures correct behavior with `relativeCSSInjection` and code-split chunks that load asynchronously.
+For `injectCode` and `injectCodeFunction`, the virtual module uses a `MutationObserver` to identify styles added during the callback. Append your `<style>` elements synchronously to the configured target. If you insert styles elsewhere or defer the insertion with a promise, timer or animation frame, your code must handle their cleanup.
 
-#### Dev mode (Mute & Observe)
+### Development and hot module replacement
 
-In development, Vite handles CSS natively for HMR. The virtual module uses a `MutationObserver` to **mute** all `<style data-vite-dev-id>` tags (by setting `media="not all"`) as soon as they appear. When you call `injectCSS()`:
-
-1. The observer is disconnected.
-2. All cached style nodes are unmuted (`media` attribute removed).
-3. If a `target` is provided, the style nodes are moved into that target.
-
-#### SSR & Web Worker safety
-
-All DOM operations are guarded by `typeof document !== 'undefined'` checks and `globalThis` is used instead of `window`. The `injectCSS()` call is a safe no-op in SSR or Web Worker contexts.
+Vite keeps its original `<style data-vite-dev-id>` elements for hot module replacement (HMR). The virtual module mutes those styles while `document.head` is inactive and synchronizes copies in other active targets. Removing one target stops its updates while HMR continues for the others.
 
 ---
 

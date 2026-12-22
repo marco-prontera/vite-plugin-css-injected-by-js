@@ -1,4 +1,6 @@
+import { createHash } from 'node:crypto';
 import { build, Plugin } from 'vite';
+import type { Payload } from './runtime/build.js';
 import { warnLog, debugLog } from './utils.log.js';
 import type { OutputAsset, OutputBundle, OutputChunk } from 'rolldown';
 import type { BuildCSSInjectionConfiguration, CSSInjectionConfiguration, PluginConfiguration } from './interface.js';
@@ -13,6 +15,36 @@ export type InjectCodeFunction = (cssCode: string, options: InjectCodeOptions) =
 
 const cssInjectedByJsId = '\0vite/all-css';
 export const VIRTUAL_MODULE_CSS_KEY = '__vite_css_injected_by_js__';
+
+export const VIRTUAL_MODULE_SCOPE = '__VITE_CSS_SCOPE_0000000000000000__';
+
+// The scope must participate in each chunk's filename hash. Otherwise a cached
+// lazy chunk can register its styles with a previous version of the entry point.
+export function createVirtualScope(): {
+    record(code: string, chunk: Pick<OutputChunk, 'fileName' | 'viteMetadata'>): void;
+    key(): string;
+} {
+    const parts = new Map<string, { digest: string; styles?: Set<string> }>();
+    let key: string | undefined;
+    return {
+        record(code, chunk) {
+            const digest = createHash('sha256').update(code).digest('hex');
+            parts.set(chunk.fileName, { digest, styles: chunk.viteMetadata?.importedCss });
+        },
+        key() {
+            if (!key) {
+                const hash = createHash('sha256');
+                for (const name of [...parts.keys()].sort()) {
+                    const { digest, styles } = parts.get(name)!;
+                    hash.update(name).update(digest);
+                    for (const style of styles ?? []) hash.update(style);
+                }
+                key = VIRTUAL_MODULE_SCOPE.replace('0000000000000000', hash.digest('hex').slice(0, 16));
+            }
+            return key;
+        },
+    };
+}
 
 const defaultInjectCode: InjectCode = (cssCode, { useStrictCSP, attributes }) => {
     let attributesInjection = '';
@@ -64,7 +96,7 @@ export async function buildCSSInjectionCode({
                     ['all-css']: cssInjectedByJsId,
                 },
                 output: {
-                    format: injectionCodeFormat
+                    format: injectionCodeFormat,
                 },
             },
         },
@@ -243,10 +275,13 @@ export function getJsTargetBundleKeys(
         });
 }
 
+type StyleOptions = Pick<Payload, 'attributes' | 'strict'>;
+type BuiltCSS = { code: string; style?: StyleOptions };
+
 export async function relativeCssInjection(
     bundle: OutputBundle,
     assetsWithCss: Record<string, string[]>,
-    buildCssCode: (css: string) => Promise<OutputChunk | null>,
+    buildCssCode: (css: string) => Promise<BuiltCSS | null>,
     topExecutionPriorityFlag: boolean,
     buildOptions?: BuildCSSInjectionConfiguration['buildOptions'],
     isVirtualModuleUsed: boolean = false,
@@ -256,18 +291,19 @@ export async function relativeCssInjection(
         process.env.VITE_CSS_INJECTED_BY_JS_DEBUG &&
             debugLog(`[vite-plugin-css-injected-by-js] Relative CSS: ${jsAssetName}: [ ${cssAssets.join(',')} ]`);
         const assetCss = preRenderCSSCode(concatCssAndDeleteFromBundle(bundle, cssAssets));
-        const cssInjectionCode = assetCss.length > 0 ? (await buildCssCode(assetCss))?.code : '';
+        const injection = assetCss.length > 0 ? await buildCssCode(assetCss) : null;
 
         // We have already filtered these chunks to be RenderedChunks
         const jsAsset = bundle[jsAssetName] as OutputChunk;
         injectAndFixMap(
             jsAsset,
-            cssInjectionCode ?? '',
+            injection?.code ?? '',
             assetCss,
             buildOptions,
             topExecutionPriorityFlag,
             bundle,
-            isVirtualModuleUsed
+            isVirtualModuleUsed,
+            injection?.style
         );
     }
 }
@@ -278,7 +314,7 @@ let previousFacadeModuleId = '';
 export async function globalCssInjection(
     bundle: OutputBundle,
     cssAssets: string[],
-    buildCssCode: (css: string) => Promise<OutputChunk | null>,
+    buildCssCode: (css: string) => Promise<BuiltCSS | null>,
     jsAssetsFilterFunction: PluginConfiguration['jsAssetsFilterFunction'],
     topExecutionPriorityFlag: boolean,
     buildOptions?: BuildCSSInjectionConfiguration['buildOptions'],
@@ -295,14 +331,7 @@ export async function globalCssInjection(
     process.env.VITE_CSS_INJECTED_BY_JS_DEBUG &&
         debugLog(`[vite-plugin-css-injected-by-js] Global CSS Assets: [${cssAssets.join(',')}]`);
     let allCssCode = preRenderCSSCode(concatCssAndDeleteFromBundle(bundle, cssAssets));
-    let cssInjectionCode: string = '';
-
-    if (allCssCode.length > 0) {
-        const cssCode = (await buildCssCode(allCssCode))?.code;
-        if (typeof cssCode == 'string') {
-            cssInjectionCode = cssCode;
-        }
-    }
+    let injection = allCssCode.length ? await buildCssCode(allCssCode) : null;
 
     for (const jsTargetKey of jsTargetBundleKeys) {
         const jsAsset = bundle[jsTargetKey] as OutputChunk;
@@ -312,31 +341,35 @@ export async function globalCssInjection(
          * (for example when multiple formats of same entry point are built),
          * we need to reuse the same CSS created the first time.
          */
-        if (jsAsset.facadeModuleId != null && jsAsset.isEntry && cssInjectionCode != '') {
+        if (jsAsset.facadeModuleId != null && jsAsset.isEntry && injection) {
             if (jsAsset.facadeModuleId != previousFacadeModuleId) {
                 globalCSSCodeEntryCache.clear();
             }
             previousFacadeModuleId = jsAsset.facadeModuleId;
-            globalCSSCodeEntryCache.set(jsAsset.facadeModuleId, { cssInjectionCode, allCssCode });
+            globalCSSCodeEntryCache.set(jsAsset.facadeModuleId, { injection, allCssCode });
         }
         if (
-            cssInjectionCode == '' &&
+            !injection &&
             jsAsset.isEntry &&
             jsAsset.facadeModuleId != null &&
             globalCSSCodeEntryCache.has(jsAsset.facadeModuleId)
         ) {
-            ({ cssInjectionCode, allCssCode } = globalCSSCodeEntryCache.get(jsAsset.facadeModuleId));
+            ({ injection, allCssCode } = globalCSSCodeEntryCache.get(jsAsset.facadeModuleId));
         }
 
         process.env.VITE_CSS_INJECTED_BY_JS_DEBUG &&
             debugLog(`[vite-plugin-css-injected-by-js] Global CSS inject: ${jsAsset.fileName}`);
 
-        injectAndFixMap(jsAsset, cssInjectionCode, allCssCode, buildOptions, topExecutionPriorityFlag, bundle, isVirtualModuleUsed);
-        /*jsAsset.code = buildOutputChunkWithCssInjectionCode(
-            jsAsset.code,
-            cssInjectionCode ?? '',
-            topExecutionPriorityFlag
-        );*/
+        injectAndFixMap(
+            jsAsset,
+            injection?.code ?? '',
+            allCssCode,
+            buildOptions,
+            topExecutionPriorityFlag,
+            bundle,
+            isVirtualModuleUsed,
+            injection?.style
+        );
     }
 }
 
@@ -376,14 +409,15 @@ export function isCSSRequest(request: string): boolean {
 export function injectAndFixMap(
     chunk: OutputChunk,
     cssInjectionCode: string,
-    rawCss: string, // NEW PARAMETER
+    rawCss: string,
     buildOptions: BuildCSSInjectionConfiguration['buildOptions'] | undefined,
     topExecutionPriority: boolean,
     bundle: OutputBundle,
-    isVirtualModuleUsed: boolean = false
+    isVirtualModuleUsed: boolean = false,
+    style?: StyleOptions
 ): void {
     chunk.code = chunk.code.replace(/\/\*\s*empty css\s*\*\//g, '');
-    
+
     // Check both now, since in SSR cssInjectionCode might be empty but rawCss exists
     if (!cssInjectionCode && !rawCss) return;
 
@@ -392,7 +426,9 @@ export function injectAndFixMap(
     const mapAsset = bundle[mapAssetName] as OutputAsset | undefined;
 
     if (buildOptions?.sourcemap && mapAsset?.type === 'asset') {
-        try { mapObj = JSON.parse(String(mapAsset.source)); } catch (_) {}
+        try {
+            mapObj = JSON.parse(String(mapAsset.source));
+        } catch (_) {}
     }
 
     const shiftMap = () => {
@@ -406,75 +442,23 @@ export function injectAndFixMap(
     };
 
     if (isVirtualModuleUsed) {
-        const patched = cssInjectionCode ? cssInjectionCode.replace(/document\.head/g, 'document_head') : '';
-
-        // 1. Write the payload as a REAL function for syntax highlighting and linting!
-        const payloadTemplate = function() {
-            var __vite_css_injected_by_js__ = '%%RAW_CSS%%';
-
-            /* SSR Support: Store raw CSS globally */
-            if (typeof globalThis !== 'undefined') {
-                (globalThis as any).__VITE_CSS_RAW__ = ((globalThis as any).__VITE_CSS_RAW__ || '') + __vite_css_injected_by_js__;
-            }
-
-            /* DOM Injection Support */
-            if (typeof document !== 'undefined' && typeof globalThis !== 'undefined') {
-                var executeInject: any = function(options: any) {
-                    var target = (options && options.target) || document.head;
-                    if (!target) return;
-
-                    executeInject.cache = executeInject.cache || [];
-                    
-                    for (var i = 0; i < executeInject.cache.length; i++) {
-                        if (executeInject.cache[i].target === target) {
-                            var els = executeInject.cache[i].elements;
-                            for (var j = 0; j < els.length; j++) target.appendChild(els[j]);
-                            return; 
-                        }
-                    }
-
-                    var newElements: any[] = [];
-                    var observer = new MutationObserver(function() {});
-                    var obsTarget = target.nodeType === 11 ? target : (document.documentElement || document);
-                    observer.observe(obsTarget, { childList: true, subtree: true });
-
-                    try {
-                        (function(document_head) {
-                            // %%PATCHED_CODE%%
-                        })(target);
-                    } finally {
-                        var records = observer.takeRecords();
-                        (globalThis as any).__VITE_CSS_ELS__ = (globalThis as any).__VITE_CSS_ELS__ || [];
-                        
-                        for (var i = 0; i < records.length; i++) {
-                            for (var j = 0; j < records[i].addedNodes.length; j++) {
-                                var node = records[i].addedNodes[j];
-                                newElements.push(node);
-                                (globalThis as any).__VITE_CSS_ELS__.push({ target: target, el: node }); 
-                            }
-                        }
-                        observer.disconnect();
-                    }
-
-                    executeInject.cache.push({ target: target, elements: newElements });
-                };
-
-                (globalThis as any).__VITE_CSS_QUEUE__ = (globalThis as any).__VITE_CSS_QUEUE__ || [];
-                (globalThis as any).__VITE_CSS_QUEUE__.push(executeInject);
-            }
-        };
-
-        // 2. Serialize the function to a string, and replace our placeholders!
-        const payload = `(${payloadTemplate.toString()})();`
-            // Transpilers may requote the placeholder, and replacer functions keep `$` patterns of the CSS
-            // from being interpreted
-            .replace(/(['"])%%RAW_CSS%%\1/, () => JSON.stringify(rawCss || ''))
-            .replace('// %%PATCHED_CODE%%', () => patched);
-
-        const singleLine = payload.replace(/\n/g, '').replace(/\s{2,}/g, ' ');
-
-        // Decision 1: ALWAYS put at the top for virtual module to ensure queue is ready
-        chunk.code = singleLine + '\n' + chunk.code;
+        // Keep the CSS literal intact, including whitespace and dollar patterns. Each
+        // chunk carries only its data and optional custom injector, never a runtime copy.
+        const custom = cssInjectionCode
+            ? `,inject:function(document_head,document){${cssInjectionCode.replace(/document\.head/g, 'document_head').replace(/\r?\n/g, '')}}`
+            : '';
+        const options = style ? JSON.stringify(style).slice(1, -1) : '';
+        const payload =
+            `(function(${VIRTUAL_MODULE_CSS_KEY}){` +
+            `if(typeof globalThis==="undefined")return;` +
+            `var scope=globalThis.${VIRTUAL_MODULE_SCOPE}=globalThis.${VIRTUAL_MODULE_SCOPE}||{};` +
+            `scope.raw=(scope.raw||"")+${VIRTUAL_MODULE_CSS_KEY};` +
+            `if(typeof document==="undefined")return;` +
+            `var p={css:${VIRTUAL_MODULE_CSS_KEY}${options ? ',' + options : ''}${custom}};` +
+            `var runtime=scope.__VITE_CSS_RUNTIME__;` +
+            `if(runtime)runtime.register(p);else (scope.__VITE_CSS_QUEUE__=scope.__VITE_CSS_QUEUE__||[]).push(p);` +
+            `})(${JSON.stringify(rawCss)});`;
+        chunk.code = payload + '\n' + chunk.code;
         shiftMap();
     } else {
         const singleLine = cssInjectionCode.replace(/\n/g, '');
