@@ -12,7 +12,7 @@ customElements.define(
         }
 
         connectedCallback() {
-            injectCSS({ target: this.shadowRoot });
+            injectCSS({ target: this.shadowRoot, strategy: this.getAttribute('strategy') ?? undefined });
         }
 
         disconnectedCallback() {

@@ -1,5 +1,9 @@
 declare module 'virtual:css-injected-by-js' {
+    export type CSSInjectionStrategy = 'styleTag' | 'adoptedStyleSheets' | 'auto';
+
     export interface InjectCSSOptions {
+        /** Use shared stylesheets in compatible shadow roots. Defaults to styleTag. */
+        strategy?: CSSInjectionStrategy;
         /** The target for bundled styles. Defaults to document.head. */
         target?: HTMLElement | ShadowRoot;
     }
